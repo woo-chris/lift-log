@@ -310,58 +310,106 @@ const PRESETS = [
 const RPE_CHIPS = [5, 6, 7, 8, 9];
 const STORAGE_KEY = 'state-v1';
 
-// ===== STORAGE WRAPPER — Triple safety net =====
-// 1) window.storage (cloud, if available)
-// 2) localStorage (local fallback, works on mobile browsers)
-// 3) Manual backup via export/import string
+// ===== STORAGE — IndexedDB primary, localStorage backup =====
+// iOS PWA/Safari periodically evicts localStorage (ITP, 7-day rule, memory pressure).
+// IndexedDB is far more stable, especially when paired with navigator.storage.persist().
+
+const IDB_NAME = 'lift-log-db';
+const IDB_STORE = 'state';
+
+let dbPromise = null;
+const getDB = () => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('IndexedDB not available')); return; }
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      try { req.result.createObjectStore(IDB_STORE); } catch (e) {}
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('IDB blocked'));
+  });
+  // Don't cache rejections — allow retry
+  dbPromise.catch(() => { dbPromise = null; });
+  return dbPromise;
+};
+
+const idbGet = async (key) => {
+  const db = await getDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+};
+
+const idbSet = async (key, value) => {
+  const db = await getDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(value, key);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('TX aborted'));
+  });
+};
+
+// Ask iOS to NOT evict our data automatically
+export const requestPersistent = async () => {
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      return await navigator.storage.persist();
+    }
+  } catch (e) {}
+  return false;
+};
 
 const storageGet = async (key) => {
-  // Try cloud first
+  // Prefer IndexedDB (stable on iOS PWA)
+  try {
+    const v = await idbGet(key);
+    if (v) return { value: v, source: 'idb' };
+  } catch (e) {}
+  // Fall back to localStorage (may have older data from previous version)
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const v = localStorage.getItem(key);
+      if (v) {
+        // Auto-migrate to IDB on first read
+        try { await idbSet(key, v); } catch (e) {}
+        return { value: v, source: 'idb' };
+      }
+    }
+  } catch (e) {}
+  // Last resort: Claude env storage (only relevant inside Claude artifact)
   try {
     if (window.storage && typeof window.storage.get === 'function') {
       const r = await window.storage.get(key, false);
       if (r && r.value) return { value: r.value, source: 'cloud' };
     }
   } catch (e) {}
-  // Fallback to localStorage
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const v = localStorage.getItem(key);
-      if (v) return { value: v, source: 'local' };
-    }
-  } catch (e) {}
   return null;
 };
 
 const storageSet = async (key, value) => {
-  let cloudOK = false;
-  let localOK = false;
-
-  // Try cloud
-  try {
-    if (window.storage && typeof window.storage.set === 'function') {
-      const r = await window.storage.set(key, value, false);
-      if (r) cloudOK = true;
-    }
-  } catch (e) {}
-
-  // Always also try localStorage (belt + suspenders)
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(key, value);
-      localOK = true;
-    }
-  } catch (e) {}
-
-  if (cloudOK) return 'cloud';
+  let idbOK = false, localOK = false;
+  // Primary: IndexedDB
+  try { await idbSet(key, value); idbOK = true; } catch (e) {}
+  // Backup: localStorage (belt + suspenders; survives most cases)
+  try { if (typeof localStorage !== 'undefined') { localStorage.setItem(key, value); localOK = true; } } catch (e) {}
+  if (idbOK) return 'idb';
   if (localOK) return 'local';
   return false;
 };
 
-// Sync version for unload events (no await)
+// Sync version for unload events — IDB is async only, so use localStorage here.
+// IDB write was already fired by the debounced auto-save 150ms before.
 const storageSetSync = (key, value) => {
-  try { window.storage && window.storage.set(key, value, false); } catch (e) {}
   try { localStorage && localStorage.setItem(key, value); } catch (e) {}
+  // Best-effort IDB fire-and-forget
+  try { idbSet(key, value); } catch (e) {}
 };
 
 // ===== REST TIMER =====
@@ -696,6 +744,14 @@ const SaveIndicator = ({ status, source }) => {
       </span>
     );
   }
+  if (status === 'saved' && source === 'idb') {
+    return (
+      <span className="flex items-center gap-1.5 text-[10px] tracking-widest font-bold text-green-400">
+        <HardDrive size={11} />
+        SAVED
+      </span>
+    );
+  }
   if (status === 'saved' && source === 'cloud') {
     return (
       <span className="flex items-center gap-1.5 text-[10px] tracking-widest font-bold text-green-400">
@@ -706,9 +762,9 @@ const SaveIndicator = ({ status, source }) => {
   }
   if (status === 'saved' && source === 'local') {
     return (
-      <span className="flex items-center gap-1.5 text-[10px] tracking-widest font-bold text-cyan-400">
+      <span className="flex items-center gap-1.5 text-[10px] tracking-widest font-bold text-yellow-500" title="localStorage only — iOS에서 불안정">
         <HardDrive size={11} />
-        LOCAL
+        LOCAL ⚠
       </span>
     );
   }
@@ -776,6 +832,8 @@ const App = () => {
 
   // Load on mount
   useEffect(() => {
+    // Ask iOS to NOT auto-evict our data (silent — no UI feedback needed)
+    requestPersistent();
     (async () => {
       const r = await storageGet(STORAGE_KEY);
       if (r && r.value) {
